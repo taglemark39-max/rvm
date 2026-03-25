@@ -60,6 +60,9 @@ static const int PIN_INDUCTIVE = 26;       // Digital input
 static const int PIN_SERVO = 27;           // PWM output
 static const bool PHOTO_SENSOR_ACTIVE_LOW = true;
 static const bool PHOTO_USE_INTERNAL_PULLUP = false;
+static const bool INDUCTIVE_SENSOR_ACTIVE_LOW = true;
+static const bool INDUCTIVE_USE_INTERNAL_PULLUP = true;
+static const bool INDUCTIVE_USE_DYNAMIC_IDLE_DETECT = true;
 
 static const int PIN_RELAY_SLOT_1 = 14;
 static const int PIN_RELAY_SLOT_2 = 12;
@@ -145,6 +148,8 @@ static unsigned long beamBlockEndMs   = 0;
 static float   capturedWeight         = 0.0f;
 static bool    capturedMetal          = false;
 static int     lastPhotoRawLevel      = HIGH;
+static int     lastInductiveRawLevel  = HIGH;
+static int     inductiveIdleRawLevel  = HIGH;
 
 unsigned long plasticCount = 0;
 unsigned long aluminumCount = 0;
@@ -208,6 +213,22 @@ void setServoAngle(int angle) {
 
 String rewardModeToText(RewardMode mode) {
   return (mode == REWARD_WIFI) ? "wifi" : "charging";
+}
+
+String sensorStateToText(SensorState state) {
+  if (state == SENSOR_IDLE) {
+    return "IDLE";
+  }
+  if (state == SENSOR_BEAM_BLOCKED) {
+    return "BEAM_BLOCKED";
+  }
+  if (state == SENSOR_BEAM_RELEASED) {
+    return "BEAM_RELEASED";
+  }
+  if (state == SENSOR_DEBOUNCE) {
+    return "DEBOUNCE";
+  }
+  return "UNKNOWN";
 }
 
 bool isDigitsOnly(const String &s) {
@@ -399,7 +420,7 @@ void updateChargingSlots() {
 // Sample metal and weight at this instant (called repeatedly while beam is blocked)
 // Inductive sensor is NPN type: signal goes LOW when metal is detected.
 void sampleSensorsWhileBlocked() {
-  if (digitalRead(PIN_INDUCTIVE) == LOW) {
+  if (isInductiveMetalDetected()) {
     capturedMetal = true;
   }
   // Weight: track the peak reading during transit
@@ -416,6 +437,15 @@ bool isPhotoBeamBlocked() {
   return PHOTO_SENSOR_ACTIVE_LOW ? (raw == LOW) : (raw == HIGH);
 }
 
+bool isInductiveMetalDetected() {
+  int raw = digitalRead(PIN_INDUCTIVE);
+  if (INDUCTIVE_USE_DYNAMIC_IDLE_DETECT) {
+    // Treat any deviation from idle baseline as a detection event.
+    return raw != inductiveIdleRawLevel;
+  }
+  return INDUCTIVE_SENSOR_ACTIVE_LOW ? (raw == LOW) : (raw == HIGH);
+}
+
 void logPhotoSensorEdge() {
   int raw = digitalRead(PIN_PHOTOELECTRIC);
   if (raw != lastPhotoRawLevel) {
@@ -424,6 +454,19 @@ void logPhotoSensorEdge() {
     Serial.print(raw == HIGH ? "HIGH" : "LOW");
     Serial.print(" blocked=");
     Serial.println(isPhotoBeamBlocked() ? "YES" : "NO");
+  }
+}
+
+void logInductiveSensorEdge() {
+  int raw = digitalRead(PIN_INDUCTIVE);
+  if (raw != lastInductiveRawLevel) {
+    lastInductiveRawLevel = raw;
+    Serial.print("[SENSOR] Inductive raw changed=");
+    Serial.print(raw == HIGH ? "HIGH" : "LOW");
+    Serial.print(" idle=");
+    Serial.print(inductiveIdleRawLevel == HIGH ? "HIGH" : "LOW");
+    Serial.print(" metal=");
+    Serial.println(isInductiveMetalDetected() ? "YES" : "NO");
   }
 }
 
@@ -553,6 +596,7 @@ void applyRewardMode(const RewardResult &r, RewardMode mode, const String &phone
 // -------------------- Sensor State Machine Handler --------------------
 void handleSensorStateMachine() {
   logPhotoSensorEdge();
+  logInductiveSensorEdge();
   unsigned long now = millis();
   bool beamBlocked = isPhotoBeamBlocked();
 
@@ -1020,6 +1064,38 @@ void handleStatusJson() {
   server.send(200, "application/json", json);
 }
 
+void handleDebugSensorsJson() {
+  int photoRaw = digitalRead(PIN_PHOTOELECTRIC);
+  int inductiveRaw = digitalRead(PIN_INDUCTIVE);
+  bool photoBlocked = isPhotoBeamBlocked();
+  bool inductiveMetal = isInductiveMetalDetected();
+
+  String json = "{";
+  json += "\"uptimeMs\":" + String(millis()) + ",";
+  json += "\"sensorState\":\"" + sensorStateToText(sensorState) + "\",";
+  json += "\"photo\":{";
+  json += "\"raw\":" + String(photoRaw) + ",";
+  json += "\"activeLow\":" + String(PHOTO_SENSOR_ACTIVE_LOW ? "true" : "false") + ",";
+  json += "\"pullup\":" + String(PHOTO_USE_INTERNAL_PULLUP ? "true" : "false") + ",";
+  json += "\"blocked\":" + String(photoBlocked ? "true" : "false");
+  json += "},";
+  json += "\"inductive\":{";
+  json += "\"raw\":" + String(inductiveRaw) + ",";
+  json += "\"activeLow\":" + String(INDUCTIVE_SENSOR_ACTIVE_LOW ? "true" : "false") + ",";
+  json += "\"pullup\":" + String(INDUCTIVE_USE_INTERNAL_PULLUP ? "true" : "false") + ",";
+  json += "\"dynamicIdle\":" + String(INDUCTIVE_USE_DYNAMIC_IDLE_DETECT ? "true" : "false") + ",";
+  json += "\"idleRaw\":" + String(inductiveIdleRawLevel) + ",";
+  json += "\"metal\":" + String(inductiveMetal ? "true" : "false");
+  json += "},";
+  json += "\"capture\":{";
+  json += "\"capturedMetal\":" + String(capturedMetal ? "true" : "false") + ",";
+  json += "\"capturedWeight\":" + String(capturedWeight, 2);
+  json += "}";
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
 void setupCaptivePortal() {
   WiFi.mode(WIFI_AP);
   if (AP_PASSWORD && strlen(AP_PASSWORD) >= 8) {
@@ -1043,6 +1119,7 @@ void setupCaptivePortal() {
   server.on("/start_charge", HTTP_GET, handleStartCharge);
   server.on("/start_charge_mine", HTTP_GET, handleStartChargeMine);
   server.on("/status",            HTTP_GET, handleStatusJson);
+  server.on("/debug_sensors",     HTTP_GET, handleDebugSensorsJson);
 
   server.onNotFound(handlePortalRoot);
   server.begin();
@@ -1061,12 +1138,22 @@ void setup() {
   Serial.println("[TM1637] HW-069 display ready");
 
   pinMode(PIN_PHOTOELECTRIC, PHOTO_USE_INTERNAL_PULLUP ? INPUT_PULLUP : INPUT);
-  pinMode(PIN_INDUCTIVE, INPUT_PULLUP);  // NPN: pull-up keeps line HIGH at rest, LOW when metal detected
+  pinMode(PIN_INDUCTIVE, INDUCTIVE_USE_INTERNAL_PULLUP ? INPUT_PULLUP : INPUT);
   lastPhotoRawLevel = digitalRead(PIN_PHOTOELECTRIC);
+  lastInductiveRawLevel = digitalRead(PIN_INDUCTIVE);
+  inductiveIdleRawLevel = lastInductiveRawLevel;
   Serial.print("[SENSOR] Photo config active=");
   Serial.print(PHOTO_SENSOR_ACTIVE_LOW ? "LOW" : "HIGH");
   Serial.print(", pullup=");
   Serial.println(PHOTO_USE_INTERNAL_PULLUP ? "ON" : "OFF");
+  Serial.print("[SENSOR] Inductive config active=");
+  Serial.print(INDUCTIVE_SENSOR_ACTIVE_LOW ? "LOW" : "HIGH");
+  Serial.print(", pullup=");
+  Serial.println(INDUCTIVE_USE_INTERNAL_PULLUP ? "ON" : "OFF");
+  Serial.print("[SENSOR] Inductive dynamic idle detect=");
+  Serial.println(INDUCTIVE_USE_DYNAMIC_IDLE_DETECT ? "ON" : "OFF");
+  Serial.print("[SENSOR] Inductive idle baseline=");
+  Serial.println(inductiveIdleRawLevel == HIGH ? "HIGH" : "LOW");
 
   for (int i = 0; i < 3; i++) {
     pinMode(chargingSlots[i].relayPin, OUTPUT);
